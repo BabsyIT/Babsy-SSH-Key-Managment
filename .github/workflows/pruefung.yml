@@ -14,12 +14,24 @@ on:
 permissions:
   contents: read
 
+# Schiebt jemand nach, ist die vorige Prüfung überholt.
+concurrency:
+  group: pruefung-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# Öffentliches Repository: Alle Jobs laufen auf GitHub-Läufern, nie auf den
+# eigenen. Ein Pull Request aus einem Fork könnte sonst beliebigen Code auf
+# einem Läufer der Organisation ausführen.
+
 jobs:
   workflows:
     name: Workflows (actionlint)
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: actionlint
         env:
@@ -27,20 +39,30 @@ jobs:
           # dreissig Stil-Hinweise (fehlende Anführungszeichen bei festen
           # Werten). Die sollen den Merge nicht blockieren, echte Fehler schon.
           SHELLCHECK_OPTS: -S warning
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        # Feste Version, gegen die Prüfsumme geprüft — statt ein Skript aus
+        # dem Netz direkt auszuführen.
         run: |
-          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
-          ./actionlint -color
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color
 
   ansible:
     name: Ansible (Syntax und Lint)
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: ansible
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           # ansible-core 2.21 verlangt mindestens Python 3.12
           python-version: '3.13'
@@ -62,11 +84,14 @@ jobs:
 
   skripte:
     name: Skripte (shellcheck, Python)
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
 
@@ -74,6 +99,10 @@ jobs:
         # Nur Fehler: Die Skripte unter scripts/ sind Referenz, nicht der
         # produktive Weg (siehe README). Warnungen dort sind bekannt.
         run: shellcheck -S error scripts/*.sh
+
+      # Der Rollentest ist Teil der Prüfung selbst — für ihn gilt mehr.
+      - name: shellcheck (Rollentest)
+        run: shellcheck -S warning tests/rolle/pruefen.sh
 
       - name: Python übersetzen
         run: python -m py_compile scripts/*.py
@@ -84,6 +113,7 @@ jobs:
 
   rolle:
     name: Rolle auf ${{ matrix.os }}
+    timeout-minutes: 20
     # Die Rolle echt ausführen — gegen den frischen Runner selbst. Linux für die
     # Server, macOS für den Mac Mini. Syntax und Lint allein hätten weder das
     # nie angelegte Konto noch den stündlichen sshd-Neustart gefunden.
@@ -93,9 +123,11 @@ jobs:
         os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
 
@@ -104,3 +136,38 @@ jobs:
 
       - name: Rolle anlegen, wiederholen, entziehen
         run: tests/rolle/pruefen.sh
+
+  geheimnisse:
+    name: Geheimnisse (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Für den Blick auf alle Commits eines Pull Requests
+          fetch-depth: 0
+
+      - name: gitleaks installieren
+        env:
+          GITLEAKS_VERSION: 8.30.0
+          GITLEAKS_SHA256: 79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+
+      # Der Stand, wie er gemergt würde. Funde werden geschwärzt ausgegeben —
+      # das Log dieses öffentlichen Repositorys kann jeder lesen.
+      - name: gitleaks (Dateien)
+        run: '"$RUNNER_TEMP/gitleaks" dir . --redact --no-banner --verbose'
+
+      # Jeder Commit des Pull Requests — auch ein Geheimnis, das in einem
+      # späteren Commit wieder gelöscht wurde, steht sonst in der Historie.
+      - name: gitleaks (Commits des Pull Requests)
+        if: github.event_name == 'pull_request'
+        env:
+          BASIS: ${{ github.event.pull_request.base.sha }}
+          KOPF: ${{ github.event.pull_request.head.sha }}
+        run: '"$RUNNER_TEMP/gitleaks" git . --redact --no-banner --verbose --log-opts="${BASIS}..${KOPF}"'
