@@ -15,14 +15,25 @@ on:
   # Manual trigger
   workflow_dispatch:
     inputs:
+      # Feste Auswahl statt Freitext: Der Wert landet in Shell-Befehlen und
+      # in --limit. Vorher wurde er per ${{ }} direkt in die Skripte
+      # eingesetzt — wer den Lauf starten durfte, konnte so beliebige Befehle
+      # auf dem Runner ausführen, neben dem SSH-Schlüssel für alle Server.
       target_environment:
-        description: 'Target environment (all/production/staging/development)'
+        description: 'Target environment'
+        type: choice
         required: false
         default: 'all'
+        options:
+          - all
+          - production
+          - staging
+          - development
       dry_run:
         description: 'Dry run (check mode only)'
+        type: boolean
         required: false
-        default: 'false'
+        default: false
 
   # Scheduled deployment (täglich um 6 Uhr UTC als Backup)
   #
@@ -41,19 +52,56 @@ concurrency:
   group: deploy-users
   cancel-in-progress: false
 
+# Nur lesen. Mehr bekommt allein der Job, der bei einem Fehlschlag ein Issue
+# anlegt.
+permissions:
+  contents: read
+
 jobs:
   deploy-users:
     name: Deploy Users via Ansible
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: write   # Issue bei fehlgeschlagenem Lauf
+    env:
+      # Eingaben nur über Umgebungsvariablen in die Skripte, nie per ${{ }}.
+      # Läufe ohne Eingabe (Zeitplan, Push, repository_dispatch) gelten der
+      # Produktion.
+      TARGET_ENVIRONMENT: ${{ inputs.target_environment || 'production' }}
+      DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
 
     steps:
+      - name: Eingaben prüfen
+        # Zweite Sicherung neben der Auswahlliste: Was hier nicht bekannt ist,
+        # wird abgewiesen, bevor ein Schlüssel auf der Platte liegt — auch
+        # wenn GitHub die Auswahl einmal anders prüfen sollte als heute.
+        run: |
+          case "$TARGET_ENVIRONMENT" in
+            all|production|staging|development) ;;
+            *)
+              echo "::error::Unbekannte Zielumgebung — erlaubt sind all, production, staging, development."
+              exit 1
+              ;;
+          esac
+          case "$DRY_RUN" in
+            true|false) ;;
+            *)
+              echo "::error::dry_run muss true oder false sein."
+              exit 1
+              ;;
+          esac
+          echo "Ziel: $TARGET_ENVIRONMENT, Trockenlauf: $DRY_RUN"
+
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Set up Python for Ansible
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
 
@@ -66,7 +114,13 @@ jobs:
         env:
           ANSIBLE_SSH_KEY: ${{ secrets.ANSIBLE_SSH_PRIVATE_KEY }}
         run: |
+          # umask 077 vor dem Schreiben: Der Schluessel ist nie, auch nicht
+          # fuer einen Augenblick, fuer andere lesbar. Ein chmod danach liesse
+          # dieses Fenster offen. Entfernt wird er im letzten Schritt, auch
+          # nach einem Fehlschlag.
+          umask 077
           mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
           # Der abschliessende Zeilenumbruch ist Pflicht: OpenSSH liest einen
           # privaten Schluessel ohne ihn nicht und meldet nur «error in
           # libcrypto». Vorher stand hier printf '%s' — solange das Secret den
@@ -107,8 +161,7 @@ jobs:
           COCKPIT_TOKEN_PROD: ${{ secrets.SSH_API_TOKEN }}
           COCKPIT_TOKEN_TEST: ${{ secrets.SSH_API_TOKEN_TEST }}
         run: |
-          TARGET="${{ github.event.inputs.target_environment || 'production' }}"
-          if [ "$TARGET" = "development" ]; then
+          if [ "$TARGET_ENVIRONMENT" = "development" ]; then
             URL="$COCKPIT_URL_TEST"; TOKEN="$COCKPIT_TOKEN_TEST"; NAME="SSH_API_TOKEN_TEST"
           else
             URL="$COCKPIT_URL_PROD"; TOKEN="$COCKPIT_TOKEN_PROD"; NAME="SSH_API_TOKEN"
@@ -160,11 +213,13 @@ jobs:
           echo "User mapping file is valid JSON"
 
       - name: Display deployment info
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           echo "=== Deployment Information ==="
-          echo "Target environment: ${{ github.event.inputs.target_environment || 'production' }}"
-          echo "Dry run: ${{ github.event.inputs.dry_run || 'false' }}"
-          echo "Trigger: ${{ github.event_name }}"
+          echo "Target environment: $TARGET_ENVIRONMENT"
+          echo "Dry run: $DRY_RUN"
+          echo "Trigger: $EVENT_NAME"
           echo "Timestamp: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
           echo ""
           echo "=== User Count ==="
@@ -177,7 +232,7 @@ jobs:
         continue-on-error: true
 
       - name: Run Ansible playbook (Dry Run)
-        if: github.event.inputs.dry_run == 'true'
+        if: env.DRY_RUN == 'true'
         working-directory: ansible
         env:
           ANSIBLE_HOST_KEY_CHECKING: 'False'
@@ -188,35 +243,29 @@ jobs:
           # angefordert war. Damit prueft er nicht, was spaeter geschieht — und
           # ein Trockenlauf, der etwas anderes tut als der Ernstfall, ist
           # schlimmer als keiner.
-          TARGET="${{ github.event.inputs.target_environment || 'production' }}"
-
-          if [ "$TARGET" = "all" ]; then
-            LIMIT_FLAG=""
-          else
-            LIMIT_FLAG="--limit ${TARGET}"
+          LIMIT_ARGS=()
+          if [ "$TARGET_ENVIRONMENT" != "all" ]; then
+            LIMIT_ARGS=(--limit "$TARGET_ENVIRONMENT")
           fi
 
           ansible-playbook \
             -i inventory/hosts.yml \
-            ${LIMIT_FLAG} \
+            "${LIMIT_ARGS[@]}" \
             --check \
             --diff \
             -v \
             playbooks/deploy-users.yml
 
       - name: Run Ansible playbook (Production)
-        if: github.event.inputs.dry_run != 'true'
+        if: env.DRY_RUN != 'true'
         working-directory: ansible
         env:
           ANSIBLE_HOST_KEY_CHECKING: 'False'
           ANSIBLE_SSH_PRIVATE_KEY_FILE: ~/.ssh/deploy_key
         run: |
-          TARGET="${{ github.event.inputs.target_environment || 'production' }}"
-
-          if [ "$TARGET" = "all" ]; then
-            LIMIT_FLAG=""
-          else
-            LIMIT_FLAG="--limit ${TARGET}"
+          LIMIT_ARGS=()
+          if [ "$TARGET_ENVIRONMENT" != "all" ]; then
+            LIMIT_ARGS=(--limit "$TARGET_ENVIRONMENT")
           fi
 
           # Die Ausgabe wird mitgeschrieben, damit der naechste Schritt das
@@ -226,7 +275,7 @@ jobs:
           set -o pipefail
           ansible-playbook \
             -i inventory/hosts.yml \
-            ${LIMIT_FLAG} \
+            "${LIMIT_ARGS[@]}" \
             -v \
             playbooks/deploy-users.yml 2>&1 | tee "$RUNNER_TEMP/ansible-run.log"
 
@@ -234,7 +283,7 @@ jobs:
         # Auch nach einem Fehlschlag: Gerade dann soll das Cockpit den Host
         # nicht weiter als verwaltet zeigen. Trockenlaeufe nicht — ein --check
         # belegt nicht, dass Benutzer tatsaechlich angelegt wurden.
-        if: always() && github.event.inputs.dry_run != 'true'
+        if: always() && env.DRY_RUN != 'true'
         env:
           # Die Adressen sind nicht geheim und haben feste Vorgaben; als
           # Repository-Variable lassen sie sich trotzdem umstellen.
@@ -246,11 +295,9 @@ jobs:
           COCKPIT_TOKEN_TEST: ${{ secrets.SSH_API_TOKEN_TEST }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          TARGET="${{ github.event.inputs.target_environment || 'production' }}"
-
           # Dieselbe Trennung wie beim Verzeichnis: Entwicklungslaeufe meldet
           # das Test-Cockpit, alle anderen das produktive.
-          if [ "$TARGET" = "development" ]; then
+          if [ "$TARGET_ENVIRONMENT" = "development" ]; then
             URL="$COCKPIT_URL_TEST"; TOKEN="$COCKPIT_TOKEN_TEST"
           else
             URL="$COCKPIT_URL_PROD"; TOKEN="$COCKPIT_TOKEN_PROD"
@@ -288,29 +335,47 @@ jobs:
           fi
           echo
 
-      - name: Generate deployment report
+      - name: SSH-Schluessel entfernen
+        # Immer, auch nach Fehlschlag oder Abbruch. GitHub-Runner werden zwar
+        # verworfen, aber darauf soll sich der Schluessel fuer alle Server
+        # nicht verlassen muessen.
         if: always()
         run: |
-          echo "### Deployment Report" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "- **Status**: ${{ job.status }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **Environment**: ${{ github.event.inputs.target_environment || 'production' }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **Dry Run**: ${{ github.event.inputs.dry_run || 'false' }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **Triggered by**: ${{ github.event_name }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **Timestamp**: $(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
+          if [ -f ~/.ssh/deploy_key ]; then
+            shred -u ~/.ssh/deploy_key 2>/dev/null || rm -f ~/.ssh/deploy_key
+          fi
+          echo "Schluessel entfernt"
+
+      - name: Generate deployment report
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          {
+            echo "### Deployment Report"
+            echo ""
+            echo "- **Status**: $JOB_STATUS"
+            echo "- **Environment**: $TARGET_ENVIRONMENT"
+            echo "- **Dry Run**: $DRY_RUN"
+            echo "- **Triggered by**: $EVENT_NAME"
+            echo "- **Timestamp**: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
 
           if [ -f config/user-mapping.json ]; then
             USER_COUNT=$(jq '.users | length' config/user-mapping.json)
-            echo "- **Users deployed**: $USER_COUNT" >> $GITHUB_STEP_SUMMARY
-            echo "" >> $GITHUB_STEP_SUMMARY
-            echo "#### User List" >> $GITHUB_STEP_SUMMARY
-            jq -r '.users[] | "- **\(.local_user)** (GitHub: @\(.github_user)) - Sudo: \(.sudo_access)"' config/user-mapping.json >> $GITHUB_STEP_SUMMARY
+            {
+              echo "- **Users deployed**: $USER_COUNT"
+              echo ""
+              echo "#### User List"
+              jq -r '.users[] | "- **\(.local_user)** (GitHub: @\(.github_user)) - Sudo: \(.sudo_access)"' config/user-mapping.json
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Create GitHub Issue on Ansible Deployment Failure
         if: failure()
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             const fs = require('fs');
@@ -335,8 +400,8 @@ jobs:
             **Branch:** ${context.ref}
             **Commit:** ${context.sha.substring(0, 7)}
             **Timestamp:** ${new Date().toISOString()}
-            **Target Environment:** ${context.payload.inputs?.target_environment || 'production'}
-            **Dry Run:** ${context.payload.inputs?.dry_run || 'false'}
+            **Target Environment:** ${process.env.TARGET_ENVIRONMENT}
+            **Dry Run:** ${process.env.DRY_RUN}
 
             ### ⚠️ Deployment Error
 
@@ -433,30 +498,11 @@ jobs:
 
             console.log(`Created issue #${issue.data.number}`);
 
-  verify-deployment:
-    name: Verify Deployment
-    needs: deploy-users
-    runs-on: ubuntu-latest
-    if: github.event.inputs.dry_run != 'true'
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup SSH
-        run: |
-          mkdir -p ~/.ssh
-          echo "${{ secrets.ANSIBLE_SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-
-      - name: Verify user creation (sample check)
-        run: |
-          echo "Verification step - would check if users exist on target hosts"
-          # Add actual verification commands here
-          echo "✓ Verification completed"
-
-      - name: Post-deployment summary
-        run: |
-          echo "### Post-Deployment Verification" >> $GITHUB_STEP_SUMMARY
-          echo "- ✓ Deployment completed successfully" >> $GITHUB_STEP_SUMMARY
-          echo "- ✓ All checks passed" >> $GITHUB_STEP_SUMMARY
+  # Bis Dezember 2026 folgte hier ein Job «Verify Deployment». Er schrieb den
+  # SSH-Schluessel fuer alle Server ein zweites Mal auf die Platte (per ${{ }}
+  # ins Skript eingesetzt, ohne umask, nie geloescht), prüfte dann nichts und
+  # meldete immer «All checks passed». Eine Prüfung, die nie fehlschlägt,
+  # täuscht Sicherheit vor. Was er hätte belegen sollen, belegt der Lauf
+  # selbst: ansible-playbook endet mit einem Fehler, sobald ein Host
+  # unerreichbar ist oder eine Aufgabe scheitert, und das PLAY RECAP je Host
+  # geht ans Cockpit.
